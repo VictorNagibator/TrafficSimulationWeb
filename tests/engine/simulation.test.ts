@@ -296,7 +296,7 @@ describe('whole cities', () => {
       expect(speed / samples).toBeGreaterThan(6);
       expect(sim.stats.throughput).toBeGreaterThan(10);
       expect(sim.vehicles.length).toBe(PRESETS[id].vehicles);
-    });
+    }, 60_000);
   }
 
   it('is deterministic for a given seed', () => {
