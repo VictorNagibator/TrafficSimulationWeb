@@ -4,6 +4,7 @@ import type { RoadProps } from '../src/engine/network';
 import { drawLine } from '../src/engine/presets';
 import { defaultSettings } from '../src/engine/settings';
 import { Simulation } from '../src/engine/simulation';
+import type { Vehicle } from '../src/engine/vehicle';
 
 /** A simulation with incidents, rain and wear switched off, so tests are about driving only. */
 export function quietSim(seed = 1): Simulation {
@@ -14,6 +15,8 @@ export function quietSim(seed = 1): Simulation {
     weatherMode: 'clear' as const,
     roadWear: false,
     dayNightCycle: false,
+    pedestrians: 0,
+    emergencyServices: false,
   };
   return new Simulation(seed, settings);
 }
@@ -51,8 +54,13 @@ export function run(sim: Simulation, seconds: number, each?: () => void): void {
 /** Asserts that no two vehicles on the same lane or connector overlap. */
 export function overlaps(sim: Simulation): number {
   let count = 0;
-  const check = (list: { s: number; length: number }[]) => {
-    for (let i = 1; i < list.length; i++) if (list[i].s - list[i - 1].s < (list[i].length + list[i - 1].length) / 2 - 0.2) count++;
+  // An ambulance on a call drives past vehicles that pulled over to the kerb: that is not a crash.
+  const passing = (a: Vehicle, b: Vehicle) => (a.siren && b.yielding) || (b.siren && a.yielding);
+  const check = (list: Vehicle[]) => {
+    for (let i = 1; i < list.length; i++) {
+      if (passing(list[i], list[i - 1])) continue;
+      if (list[i].s - list[i - 1].s < (list[i].length + list[i - 1].length) / 2 - 0.2) count++;
+    }
   };
   for (const l of sim.geometry.lanes) check(l.vehicles);
   for (const c of sim.geometry.connectors) check(c.vehicles);

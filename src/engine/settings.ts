@@ -45,6 +45,18 @@ export interface CitySettings {
 
   /** 0..1: how readily drivers overtake slower vehicles by changing lanes. */
   laneChangeEagerness: number;
+
+  /**
+   * `wander`: a fixed number of vehicles drive around at random. `trips`: vehicles drive from
+   * homes to work and shops and back along the fastest route, following the time of day.
+   */
+  trafficMode: 'wander' | 'trips';
+  /** Vehicles on the road at the busiest hour, in trips mode. */
+  tripVehicles: number;
+  /** Ambulances are sent to accidents and other traffic makes way for them. */
+  emergencyServices: boolean;
+  /** 0..1: how many pedestrians cross at zebra crossings. */
+  pedestrians: number;
 }
 
 export function defaultSettings(): CitySettings {
@@ -65,6 +77,10 @@ export function defaultSettings(): CitySettings {
     dayNightCycle: true,
     dayLengthMinutes: 12,
     laneChangeEagerness: 0.5,
+    trafficMode: 'wander',
+    tripVehicles: 150,
+    emergencyServices: true,
+    pedestrians: 0.4,
   };
 }
 
@@ -89,5 +105,9 @@ export function sanitizeSettings(raw: Partial<CitySettings> | undefined): CitySe
     dayNightCycle: Boolean(s.dayNightCycle),
     dayLengthMinutes: clampSetting(s.dayLengthMinutes, 1, 240, d.dayLengthMinutes),
     laneChangeEagerness: clampSetting(s.laneChangeEagerness, 0, 1, d.laneChangeEagerness),
+    trafficMode: s.trafficMode === 'trips' ? 'trips' : 'wander',
+    tripVehicles: Math.round(clampSetting(s.tripVehicles, 0, 2000, d.tripVehicles)),
+    emergencyServices: Boolean(s.emergencyServices),
+    pedestrians: clampSetting(s.pedestrians, 0, 1, d.pedestrians),
   };
 }

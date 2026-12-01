@@ -295,7 +295,8 @@ describe('whole cities', () => {
       });
       expect(speed / samples).toBeGreaterThan(6);
       expect(sim.stats.throughput).toBeGreaterThan(10);
-      expect(sim.vehicles.length).toBe(PRESETS[id].vehicles);
+      // Ambulances sent to accidents come on top of the regular traffic.
+      expect(sim.vehicles.filter((v) => !v.emergency).length).toBe(PRESETS[id].vehicles);
     }, 60_000);
   }
 

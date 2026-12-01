@@ -25,7 +25,10 @@ import {
 } from './math';
 
 /** How right of way is decided at a junction. */
-export type JunctionControl = 'priority' | 'signals';
+export type JunctionControl = 'priority' | 'signals' | 'roundabout';
+
+/** Fixed-time signals follow their plan; adaptive ones extend or cut greens according to demand. */
+export type SignalMode = 'fixed' | 'adaptive';
 
 export interface NodeData {
   id: number;
@@ -34,6 +37,12 @@ export interface NodeData {
   control: JunctionControl;
   /** Green time of each signal phase, in seconds. Missing entries use the city default. */
   greens: number[];
+  signalMode?: SignalMode;
+  /**
+   * Offset of a coordinated fixed-time plan, seconds. When set, the signal runs on the city clock
+   * (part of a green wave) instead of its own timer.
+   */
+  offset?: number;
 }
 
 export interface RoadData {
@@ -50,14 +59,47 @@ export interface RoadData {
   /** 0.05 (wrecked) .. 1 (perfect). */
   quality: number;
   name: string;
+  /** The rightmost lane of each direction is reserved for buses (needs two or more lanes). */
+  busLane?: boolean;
 }
 
-export type RoadProps = Pick<RoadData, 'oneWay' | 'lanes' | 'speedLimit' | 'quality' | 'name'>;
+export type RoadProps = Pick<RoadData, 'oneWay' | 'lanes' | 'speedLimit' | 'quality' | 'name' | 'busLane'>;
+
+/**
+ * A bus stop. It is stored as a place in the world rather than a road id, so splitting or moving
+ * roads does not lose it: the geometry finds the nearest suitable lane every time it is rebuilt.
+ */
+export interface BusStop {
+  id: number;
+  x: number;
+  y: number;
+  /** Direction of travel of the buses serving it. */
+  heading: number;
+  name: string;
+}
+
+export interface BusLine {
+  id: number;
+  name: string;
+  color: string;
+  /** Stop ids in the order served; the line is a loop back to the first stop. */
+  stops: number[];
+  /** Number of buses running on the line. */
+  buses: number;
+}
+
+export interface TransitJSON {
+  stops: BusStop[];
+  lines: BusLine[];
+}
 
 export interface NetworkJSON {
   nodes: NodeData[];
   roads: RoadData[];
+  transit?: TransitJSON;
 }
+
+export const LINE_COLORS = ['#e5484d', '#2f80ed', '#f2994a', '#27ae60', '#9b51e0', '#00a3bf', '#d6409f', '#8d6e63'];
 
 /** Where a road being drawn starts or ends. */
 export type Endpoint =
@@ -89,6 +131,8 @@ const NODE_ON_LINE_TOLERANCE = 1.0;
 export class Network {
   readonly nodes = new Map<number, NodeData>();
   readonly roads = new Map<number, RoadData>();
+  readonly stops = new Map<number, BusStop>();
+  readonly lines = new Map<number, BusLine>();
   private readonly adjacency = new Map<number, Set<number>>();
   private nextId = 1;
 
@@ -214,6 +258,7 @@ export class Network {
       quality: clamp(props.quality ?? 1, MIN_QUALITY, MAX_QUALITY),
       name: props.name ?? '',
     };
+    if (props.busLane) road.busLane = true;
     this.roads.set(road.id, road);
     this.adjacency.get(a)!.add(road.id);
     this.adjacency.get(b)!.add(road.id);
@@ -265,7 +310,7 @@ export class Network {
     const a1 = this.roadAngleFrom(r1, id);
     const a2 = this.roadAngleFrom(r2, id);
     if (Math.abs(Math.abs(angleDiff(a1, a2)) - Math.PI) > (2 * Math.PI) / 180) return false;
-    if (r1.oneWay !== r2.oneWay || r1.lanes !== r2.lanes || r1.speedLimit !== r2.speedLimit || r1.name !== r2.name) return false;
+    if (r1.oneWay !== r2.oneWay || r1.lanes !== r2.lanes || r1.speedLimit !== r2.speedLimit || r1.name !== r2.name || Boolean(r1.busLane) !== Boolean(r2.busLane)) return false;
     // A one-way chain must keep flowing in one direction through the node.
     if (r1.oneWay && !((r1.b === id && r2.a === id) || (r2.b === id && r1.a === id))) return false;
     const first = r1.b === id ? r1 : r2;
@@ -293,7 +338,7 @@ export class Network {
     const b = this.pos(road.b);
     const proj = projectOnSegment(p, a, b);
     const node = this.addNode(proj.point);
-    const props: RoadProps = { oneWay: road.oneWay, lanes: road.lanes, speedLimit: road.speedLimit, quality: road.quality, name: road.name };
+    const props: RoadProps = { oneWay: road.oneWay, lanes: road.lanes, speedLimit: road.speedLimit, quality: road.quality, name: road.name, busLane: road.busLane };
     this.roads.delete(road.id);
     this.adjacency.get(road.a)!.delete(road.id);
     this.adjacency.get(road.b)!.delete(road.id);
@@ -306,12 +351,16 @@ export class Network {
 
   updateRoad(id: number, patch: Partial<RoadProps>): void {
     const road = this.road(id);
-    const geometry = (patch.lanes !== undefined && patch.lanes !== road.lanes) || (patch.oneWay !== undefined && patch.oneWay !== road.oneWay);
+    const geometry =
+      (patch.lanes !== undefined && patch.lanes !== road.lanes) ||
+      (patch.oneWay !== undefined && patch.oneWay !== road.oneWay) ||
+      (patch.busLane !== undefined && Boolean(patch.busLane) !== Boolean(road.busLane));
     if (patch.lanes !== undefined) road.lanes = clamp(Math.round(patch.lanes), MIN_LANES, MAX_LANES);
     if (patch.oneWay !== undefined) road.oneWay = patch.oneWay;
     if (patch.speedLimit !== undefined) road.speedLimit = clamp(patch.speedLimit, MIN_SPEED_LIMIT, MAX_SPEED_LIMIT);
     if (patch.quality !== undefined) road.quality = clamp(patch.quality, MIN_QUALITY, MAX_QUALITY);
     if (patch.name !== undefined) road.name = patch.name.slice(0, 40);
+    if (patch.busLane !== undefined) road.busLane = patch.busLane || undefined;
     this.touch(geometry);
   }
 
@@ -333,6 +382,68 @@ export class Network {
     const node = this.node(nodeId);
     node.greens[phase] = clamp(seconds, MIN_PHASE_SECONDS, MAX_PHASE_SECONDS);
     this.touch(false);
+  }
+
+  setSignalMode(nodeId: number, mode: SignalMode): void {
+    const node = this.node(nodeId);
+    node.signalMode = mode === 'adaptive' ? 'adaptive' : undefined;
+    if (mode === 'adaptive') node.offset = undefined;
+    this.touch(false);
+  }
+
+  /** Sets (or clears, with undefined) the green-wave offset of a signal. */
+  setOffset(nodeId: number, offset: number | undefined): void {
+    const node = this.node(nodeId);
+    node.offset = offset === undefined || !Number.isFinite(offset) ? undefined : Math.round(offset * 10) / 10;
+    this.touch(false);
+  }
+
+  // ---------------------------------------------------------------- public transport
+
+  addStop(p: Vec2, heading: number, name = ''): BusStop {
+    const stop: BusStop = { id: this.nextId++, x: round3(p.x), y: round3(p.y), heading, name: name.slice(0, 40) };
+    this.stops.set(stop.id, stop);
+    this.touch(false);
+    return stop;
+  }
+
+  removeStop(id: number): void {
+    if (!this.stops.delete(id)) return;
+    for (const line of [...this.lines.values()]) {
+      line.stops = line.stops.filter((s) => s !== id);
+      if (line.stops.length < 2) this.lines.delete(line.id);
+    }
+    this.touch(false);
+  }
+
+  renameStop(id: number, name: string): void {
+    const stop = this.stops.get(id);
+    if (!stop) return;
+    stop.name = name.slice(0, 40);
+    this.touch(false);
+  }
+
+  addLine(stops: number[], buses = 2): BusLine | undefined {
+    const valid = stops.filter((s) => this.stops.has(s));
+    if (valid.length < 2) return undefined;
+    const n = this.lines.size;
+    const line: BusLine = { id: this.nextId++, name: String(n + 1), color: LINE_COLORS[n % LINE_COLORS.length], stops: valid, buses: clamp(Math.round(buses), 0, 20) };
+    this.lines.set(line.id, line);
+    this.touch(false);
+    return line;
+  }
+
+  updateLine(id: number, patch: Partial<Pick<BusLine, 'name' | 'color' | 'buses'>>): void {
+    const line = this.lines.get(id);
+    if (!line) return;
+    if (patch.name !== undefined) line.name = patch.name.slice(0, 20);
+    if (patch.color !== undefined) line.color = patch.color;
+    if (patch.buses !== undefined) line.buses = clamp(Math.round(patch.buses), 0, 20);
+    this.touch(false);
+  }
+
+  removeLine(id: number): void {
+    if (this.lines.delete(id)) this.touch(false);
   }
 
   /** Changes the quality of a road without counting it as an edit. */
@@ -556,14 +667,23 @@ export class Network {
     this.nodes.clear();
     this.roads.clear();
     this.adjacency.clear();
+    this.stops.clear();
+    this.lines.clear();
     this.touch(true);
   }
 
   toJSON(): NetworkJSON {
-    return {
+    const json: NetworkJSON = {
       nodes: [...this.nodes.values()].map((n) => ({ ...n, greens: [...n.greens] })),
       roads: [...this.roads.values()].map((r) => ({ ...r })),
     };
+    if (this.stops.size) {
+      json.transit = {
+        stops: [...this.stops.values()].map((s) => ({ ...s })),
+        lines: [...this.lines.values()].map((l) => ({ ...l, stops: [...l.stops] })),
+      };
+    }
+    return json;
   }
 
   load(data: NetworkJSON): void {
@@ -575,9 +695,11 @@ export class Network {
         id: n.id,
         x: n.x,
         y: n.y,
-        control: n.control === 'signals' ? 'signals' : 'priority',
+        control: n.control === 'signals' || n.control === 'roundabout' ? n.control : 'priority',
         greens: Array.isArray(n.greens) ? n.greens.map((g) => clamp(Number(g) || 20, MIN_PHASE_SECONDS, MAX_PHASE_SECONDS)) : [],
       };
+      if (n.signalMode === 'adaptive') node.signalMode = 'adaptive';
+      if (typeof n.offset === 'number' && Number.isFinite(n.offset)) node.offset = n.offset;
       this.nodes.set(node.id, node);
       this.adjacency.set(node.id, new Set());
       maxId = Math.max(maxId, node.id);
@@ -594,12 +716,30 @@ export class Network {
         quality: clamp(r.quality ?? 1, MIN_QUALITY, MAX_QUALITY),
         name: typeof r.name === 'string' ? r.name : '',
       };
+      if (r.busLane) road.busLane = true;
       this.roads.set(road.id, road);
       this.adjacency.get(road.a)!.add(road.id);
       this.adjacency.get(road.b)!.add(road.id);
       maxId = Math.max(maxId, road.id);
     }
     for (const n of [...this.nodes.keys()]) if (this.degree(n) === 0) this.deleteNodeRecord(n);
+    for (const s of data.transit?.stops ?? []) {
+      if (!Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.heading)) continue;
+      this.stops.set(s.id, { id: s.id, x: s.x, y: s.y, heading: s.heading, name: typeof s.name === 'string' ? s.name.slice(0, 40) : '' });
+      maxId = Math.max(maxId, s.id);
+    }
+    for (const l of data.transit?.lines ?? []) {
+      const stops = Array.isArray(l.stops) ? l.stops.filter((id) => this.stops.has(id)) : [];
+      if (stops.length < 2) continue;
+      this.lines.set(l.id, {
+        id: l.id,
+        name: typeof l.name === 'string' ? l.name.slice(0, 20) : String(this.lines.size + 1),
+        color: typeof l.color === 'string' && /^#[0-9a-f]{6}$/i.test(l.color) ? l.color : LINE_COLORS[this.lines.size % LINE_COLORS.length],
+        stops,
+        buses: clamp(Math.round(Number(l.buses) || 0), 0, 20),
+      });
+      maxId = Math.max(maxId, l.id);
+    }
     this.nextId = maxId + 1;
     this.touch(true);
   }

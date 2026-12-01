@@ -43,8 +43,32 @@ export interface Lane {
   /** Movements available at the end of the lane. */
   readonly out: Connector[];
   approach: Approach | null;
+  /** A bus lane: only buses and emergency vehicles, and others about to turn right. */
+  readonly reserved: boolean;
   /** Vehicles on the lane, kept sorted by position (ascending). */
   vehicles: Vehicle[];
+}
+
+/** How a movement through a roundabout uses the circular carriageway. */
+export interface RingPart {
+  /** Distance along the connector where the circular part starts and ends. */
+  readonly start: number;
+  readonly end: number;
+  /** Angle (from the centre) where the vehicle joins the ring; it then circulates with falling angle. */
+  readonly enter: number;
+  /** Angle where it leaves the ring. */
+  readonly leave: number;
+  readonly radius: number;
+}
+
+export interface Roundabout {
+  readonly centre: Vec2;
+  /** Radius of the centre line of the circulating lane. */
+  readonly radius: number;
+  /** Radius of the central island. */
+  readonly island: number;
+  /** Outer edge of the carriageway. */
+  readonly outer: number;
 }
 
 export interface Connector {
@@ -58,6 +82,8 @@ export interface Connector {
   /** Comfortable speed through the turn, m/s. */
   readonly speed: number;
   readonly conflicts: Set<Connector>;
+  /** Set on movements through a roundabout. */
+  readonly ring?: RingPart;
   vehicles: Vehicle[];
 }
 
@@ -97,6 +123,7 @@ export interface Junction {
   readonly connectors: Connector[];
   /** Approaches grouped into signal phases. */
   readonly phases: Approach[][];
+  readonly roundabout: Roundabout | null;
 }
 
 export interface RoadGeom {
@@ -138,7 +165,18 @@ export const deadEndRadius = (road: RoadData): number => Math.max(roadHalfWidth(
 
 const CURB = 1.5;
 const CROSSWALK_ZONE = 4.5;
+/** Distance from the zebra centre line to the edge of the crossing zone at the lane end. */
+export const ZEBRA_SETBACK = 2.4;
 
+/** Whether a junction is built as a roundabout (it needs three or more roads). */
+export const isRoundabout = (net: Network, node: NodeData): boolean => node.control === 'roundabout' && net.degree(node.id) >= 3;
+
+/** Size of the circulating carriageway of a roundabout. */
+function roundaboutSize(rs: RoadData[]): { radius: number; island: number; outer: number } {
+  const widest = Math.max(...rs.map(roadHalfWidth));
+  const radius = clamp(widest * 1.4 + 7, 11, 20);
+  return { radius, island: radius - LANE_WIDTH / 2 - 0.4, outer: radius + LANE_WIDTH / 2 + 0.6 };
+}
 /** Builds every derived structure the simulation and the renderer need. */
 export function buildGeometry(net: Network): Geometry {
   const roads = new Map<number, RoadGeom>();
@@ -155,6 +193,7 @@ export function buildGeometry(net: Network): Geometry {
       continue;
     }
     const full = isFullJunction(net, node, rs);
+    const ring = isRoundabout(net, node) ? roundaboutSize(rs) : null;
     const entries = rs
       .map((r) => ({ r, angle: net.roadAngleFrom(r, node.id), hw: roadHalfWidth(r) }))
       .sort((x, y) => x.angle - y.angle);
@@ -169,6 +208,11 @@ export function buildGeometry(net: Network): Geometry {
         // Distance along this road where its edge meets the edge of the neighbouring road.
         const d = (o.hw + SIDEWALK_WIDTH * 0.5 + e.hw * Math.cos(alpha)) / Math.sin(alpha);
         need = Math.max(need, d);
+      }
+      if (ring) {
+        // The mouth of the road must clear the circulating carriageway, with room to flare in.
+        const clear = Math.sqrt(Math.max(0, ring.outer * ring.outer - e.hw * e.hw)) + 5;
+        need = Math.max(need, clear);
       }
       setbacks.set(`${e.r.id}:${node.id}`, need + (full ? CROSSWALK_ZONE : CURB));
     }
@@ -217,6 +261,7 @@ export function buildGeometry(net: Network): Geometry {
           offset: off,
           out: [],
           approach: null,
+          reserved: Boolean(road.busLane) && road.lanes >= 2 && i === 0,
           vehicles: [],
         };
         target.push(lane);
@@ -282,7 +327,23 @@ export function buildGeometry(net: Network): Geometry {
 
     const deadEnd = rs.length === 1;
     const nodeConnectors: Connector[] = [];
-    for (const ap of approaches) {
+    const ringSize = isRoundabout(net, node) ? roundaboutSize(rs) : null;
+    const roundabout: Roundabout | null = ringSize ? { centre: position, ...ringSize } : null;
+    if (roundabout) {
+      // Every lane may leave by every exit, including going all the way round; the ring has one lane.
+      for (const ap of approaches) {
+        for (const lane of ap.lanes) {
+          for (const exit of exits) {
+            if (exit[0].road.id === ap.road.id && ap.road.oneWay) continue;
+            const c = makeRingConnector(connectorId++, node.id, lane, exit[0], roundabout);
+            lane.out.push(c);
+            nodeConnectors.push(c);
+            connectors.push(c);
+          }
+        }
+      }
+    }
+    for (const ap of roundabout ? [] : approaches) {
       type Move = { turn: Turn; exit: Lane[] };
       const moves: Move[] = [];
       for (const exit of exits) {
@@ -340,6 +401,7 @@ export function buildGeometry(net: Network): Geometry {
       approaches,
       connectors: nodeConnectors,
       phases,
+      roundabout,
     });
   }
 
@@ -394,6 +456,62 @@ function makeConnector(id: number, node: number, from: Lane, to: Lane, turn: Tur
   const limit = kphToMps(Math.min(from.road.speedLimit, to.road.speedLimit));
   const speed = clamp(Math.sqrt(2.2 * radius), 3, limit);
   return { id, node, from, to, turn, path, length: path.length, speed, conflicts: new Set(), vehicles: [] };
+}
+
+/**
+ * A movement through a roundabout: a curve from the lane end onto the ring, an arc around the
+ * island (circulating clockwise in angle terms, which is anticlockwise on screen with Y pointing
+ * down, as in right-hand traffic) and a curve off the ring onto the exit lane.
+ */
+function makeRingConnector(id: number, node: number, from: Lane, to: Lane, r: Roundabout): Connector {
+  const C = r.centre;
+  const R = r.radius;
+  const armIn = angleOf(sub(from.end, C));
+  const armOut = angleOf(sub(to.start, C));
+  // Join the ring a little before the arm (in the direction of circulation) and leave it a little after.
+  const spread = clamp((LANE_WIDTH * 1.6) / R, 0.32, 0.75);
+  const enter = armIn - spread;
+  const leave = armOut + spread;
+  let sweep = normalizeAngle(enter - leave);
+  if (sweep <= 0.15) sweep += Math.PI * 2;
+  const onRing = (a: number) => ({ x: C.x + Math.cos(a) * R, y: C.y + Math.sin(a) * R });
+  const tangent = (a: number) => ({ x: Math.sin(a), y: -Math.cos(a) });
+  const E = onRing(enter);
+  const X = onRing(leave);
+  const p0 = from.end;
+  const p3 = to.start;
+  const dIn = dist(p0, E) * 0.55;
+  const dOut = dist(X, p3) * 0.55;
+  const entry = bezierPolyline(p0, add(p0, scale(fromAngle(from.heading), dIn)), sub(E, scale(tangent(enter), dIn)), E, 12);
+  const steps = Math.max(6, Math.ceil(sweep / 0.12));
+  const arc: Vec2[] = [];
+  for (let k = 1; k < steps; k++) arc.push(onRing(enter - (sweep * k) / steps));
+  const exit = bezierPolyline(X, add(X, scale(tangent(leave), dOut)), sub(p3, scale(fromAngle(to.heading), dOut)), p3, 12);
+  const path = new Polyline([...entry.points, ...arc, ...exit.points]);
+  const start = entry.length;
+  const end = path.length - exit.length;
+  const speed = clamp(Math.sqrt(2.2 * R), 3, kphToMps(Math.min(from.road.speedLimit, to.road.speedLimit)));
+  const turnAngle = angleDiff(from.heading, to.heading);
+  const turn: Turn = to.road.id === from.road.id ? 'U' : Math.abs(turnAngle) <= STRAIGHT_TOLERANCE ? 'S' : turnAngle > 0 ? 'R' : 'L';
+  return {
+    id,
+    node,
+    from,
+    to,
+    turn,
+    path,
+    length: path.length,
+    speed,
+    conflicts: new Set(),
+    ring: { start, end, enter, leave: enter - sweep, radius: R },
+    vehicles: [],
+  };
+}
+
+/** Angle around the roundabout centre of a point at distance `s` along a ring connector's arc. */
+export function ringAngle(c: Connector, s: number): number {
+  const r = c.ring!;
+  return r.enter - (clamp(s, r.start, r.end) - r.start) / r.radius;
 }
 
 function pathsConflict(p: Polyline, q: Polyline): boolean {

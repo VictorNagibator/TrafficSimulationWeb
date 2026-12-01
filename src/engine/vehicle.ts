@@ -1,6 +1,8 @@
+import type { Purpose } from './demand';
 import type { Connector, Dir, Lane } from './geometry';
+import type { Target } from './routing';
 
-export type VehicleKind = 'car' | 'compact' | 'suv' | 'taxi' | 'van' | 'truck' | 'bus';
+export type VehicleKind = 'car' | 'compact' | 'suv' | 'taxi' | 'van' | 'truck' | 'bus' | 'ambulance';
 
 export interface VehicleSpec {
   length: number;
@@ -23,6 +25,8 @@ export const VEHICLE_SPECS: Record<VehicleKind, VehicleSpec> = {
   van: { length: 5.4, width: 2.05, accel: 1.5, decel: 2.8, speedFactor: 0.93, weight: 7 },
   truck: { length: 8.5, width: 2.45, accel: 1.0, decel: 2.5, speedFactor: 0.85, weight: 3.5 },
   bus: { length: 11.5, width: 2.55, accel: 1.0, decel: 2.5, speedFactor: 0.85, weight: 2.5 },
+  // Never spawned at random: dispatched to accidents.
+  ambulance: { length: 5.8, width: 2.1, accel: 2.4, decel: 3.5, speedFactor: 1.25, weight: 0 },
 };
 
 export const CAR_COLORS = [
@@ -30,7 +34,7 @@ export const CAR_COLORS = [
   '#1f5fa8', '#2c7be5', '#174a7c', '#2e7d4f', '#f2c14e', '#e67e22', '#6c4f9c', '#5a3e2b',
 ];
 
-export type HoldReason = 'signal' | 'yield' | 'conflict' | 'room' | null;
+export type HoldReason = 'signal' | 'yield' | 'conflict' | 'room' | 'pedestrian' | 'circulating' | null;
 
 export type DisabledKind = 'accident' | 'breakdown';
 
@@ -44,6 +48,33 @@ export interface Disabled {
 export interface Exit {
   roadId: number;
   dir: Dir;
+}
+
+/** A journey from one part of town to another; the vehicle leaves the map when it arrives. */
+export interface Trip {
+  purpose: Purpose;
+  /** Simulation time the trip started. */
+  start: number;
+  /** Odometer reading at the start. */
+  startOdometer: number;
+}
+
+/** A bus serving a line. */
+export interface LineService {
+  line: number;
+  /** Index into the line's stops of the stop the bus is heading for. */
+  stop: number;
+  /** Seconds left at the current stop, or 0 when driving. */
+  dwell: number;
+  passengers: number;
+}
+
+/** An ambulance on a call. */
+export interface EmergencyCall {
+  /** Id of the crashed vehicle. */
+  incident: number;
+  state: 'responding' | 'onScene' | 'leaving';
+  timer: number;
 }
 
 /**
@@ -86,6 +117,16 @@ export class Vehicle {
   /** Accident partner, for drawing debris between the two cars. */
   crashedWith: number | null = null;
 
+  /** Where the vehicle is driving to, if anywhere in particular (otherwise it wanders). */
+  target: Target | null = null;
+  trip: Trip | null = null;
+  service: LineService | null = null;
+  emergency: EmergencyCall | null = null;
+  /** Set while the vehicle makes way for an emergency vehicle. */
+  yielding = false;
+  /** Sideways shift towards the kerb while making way, metres (drawn only). */
+  shoulder = 0;
+
   // Pose for rendering. `p*` is the pose before the last step, used for interpolation.
   x = 0;
   y = 0;
@@ -113,6 +154,16 @@ export class Vehicle {
     this.minGap = 1.8 + 0.8 * random();
     this.lane = lane;
     this.s = s;
+  }
+
+  /** Whether the vehicle may use bus lanes. */
+  get isBus(): boolean {
+    return this.kind === 'bus' || this.kind === 'ambulance';
+  }
+
+  /** An emergency vehicle on its way to a call, with lights and siren. */
+  get siren(): boolean {
+    return this.emergency?.state === 'responding';
   }
 
   get onConnector(): boolean {
