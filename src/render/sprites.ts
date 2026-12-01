@@ -100,7 +100,8 @@ export function drawVehicleBody(ctx: Ctx, kind: VehicleKind, color: string, L: n
   }
 
   // Cars and vans.
-  const r = kind === 'van' ? 0.45 : kind === 'compact' ? 0.75 : 0.65;
+  const boxy = kind === 'van' || kind === 'ambulance';
+  const r = boxy ? 0.45 : kind === 'compact' ? 0.75 : 0.65;
   roundRect(ctx, x0, y0, L, W, r);
   ctx.fillStyle = body;
   ctx.fill();
@@ -108,10 +109,10 @@ export function drawVehicleBody(ctx: Ctx, kind: VehicleKind, color: string, L: n
   ctx.lineWidth = 0.05;
   ctx.stroke();
 
-  const front = kind === 'van' ? 0.55 : 1.05; // bonnet length
-  const shield = kind === 'van' ? 0.75 : 0.85;
-  const rearGlass = kind === 'van' ? 0.25 : 0.55;
-  const tail = kind === 'van' ? 0.15 : 0.55;
+  const front = boxy ? 0.55 : 1.05; // bonnet length
+  const shield = boxy ? 0.75 : 0.85;
+  const rearGlass = boxy ? 0.25 : 0.55;
+  const tail = boxy ? 0.15 : 0.55;
   const inset = 0.17;
   // Windscreen.
   ctx.fillStyle = GLASS;
@@ -173,6 +174,18 @@ export function drawVehicleBody(ctx: Ctx, kind: VehicleKind, color: string, L: n
     ctx.fillRect(-0.28, -0.38, 0.46, 0.76);
     ctx.fillStyle = '#222';
     for (let i = 0; i < 3; i++) ctx.fillRect(-0.28 + i * 0.16, -0.38 + (i % 2) * 0.19, 0.08, 0.19);
+  }
+  if (kind === 'ambulance') {
+    // Red stripes along the sides, a cross on the roof and a light bar over the cab.
+    ctx.fillStyle = '#d7262d';
+    ctx.fillRect(-L / 2 + 0.2, -W / 2 + 0.05, L - 0.6, 0.22);
+    ctx.fillRect(-L / 2 + 0.2, W / 2 - 0.27, L - 0.6, 0.22);
+    ctx.fillRect(-0.9, -0.15, 1.1, 0.3);
+    ctx.fillRect(-0.5, -0.55, 0.3, 1.1);
+    ctx.fillStyle = '#2a5bd7';
+    ctx.fillRect(L / 2 - 1.75, -W / 2 + 0.3, 0.3, W / 2 - 0.3);
+    ctx.fillStyle = '#e5484d';
+    ctx.fillRect(L / 2 - 1.75, 0, 0.3, W / 2 - 0.3);
   }
   if (kind === 'suv') {
     ctx.strokeStyle = 'rgba(20,20,20,0.55)';

@@ -2,17 +2,21 @@ import { LANE_WIDTH } from '../engine/constants';
 import { type Geometry, roadHalfWidth } from '../engine/geometry';
 import { type Vec2, add, angleOf, clamp, convexHull, dist, fromAngle, lerp, normalizeAngle, rightNormal, scale, sub } from '../engine/math';
 import type { RoadPlan } from '../engine/network';
+import { dominantZone } from '../engine/demand';
 import { hash01 } from '../engine/random';
 import type { Simulation } from '../engine/simulation';
 import type { Vehicle } from '../engine/vehicle';
+import { lineRoute, stopMarkers } from './transit';
 import type { Camera } from './camera';
 import { type Decor, buildDecor } from './decor';
 import { coneSprite, glowSprite, grassTexture, pavementTexture, tintedGlow, treeSprite } from './effects';
 import { type StaticScene, buildScene } from './scene';
 import { vehicleSprite } from './sprites';
 
-export type Overlay = 'none' | 'traffic' | 'quality';
-export type Selection = { kind: 'road' | 'node' | 'vehicle'; id: number } | null;
+export type Overlay = 'none' | 'traffic' | 'quality' | 'zones';
+export type Selection = { kind: 'road' | 'node' | 'vehicle' | 'stop' | 'line'; id: number } | null;
+
+export const ZONE_COLORS = { homes: '#5fbf6a', work: '#4a8fe8', shops: '#f0a43a' } as const;
 
 export interface RenderOptions {
   selection: Selection;
@@ -26,6 +30,8 @@ export interface RenderOptions {
   moveGhost: { nodeId: number; pos: Vec2; ok: boolean } | null;
   snap: Vec2 | null;
   deleteMode: boolean;
+  transit: { draft: number[]; show: boolean; line: number | null };
+  markers: { x: number; y: number; label: string }[];
 }
 
 const smooth = (a: number, b: number, x: number) => {
@@ -248,6 +254,50 @@ export class Renderer {
       ctx.fill(scene.oneWay);
     }
 
+    // Bus lanes, roundabout islands and give-way markings.
+    ctx.fillStyle = `rgba(178,52,44,${0.55 - rain * 0.15})`;
+    ctx.fill(scene.busLanes);
+    if (px > 4) {
+      ctx.fillStyle = 'rgba(245,240,230,0.85)';
+      ctx.font = 'bold 1.6px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const m of scene.busMarks) {
+        if (m.x < view.minX || m.x > view.maxX || m.y < view.minY || m.y > view.maxY) continue;
+        ctx.save();
+        ctx.translate(m.x, m.y);
+        ctx.rotate(m.angle + Math.PI / 2);
+        ctx.fillText('BUS', 0, 0);
+        ctx.restore();
+      }
+    }
+    for (const isl of scene.islands) {
+      ctx.fillStyle = '#8b8d89';
+      ctx.beginPath();
+      ctx.arc(isl.x, isl.y, isl.island + 0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mix('#7fae5f', '#5f8a48', rain * 0.5);
+      ctx.beginPath();
+      ctx.arc(isl.x, isl.y, isl.island, 0, Math.PI * 2);
+      ctx.fill();
+      if (px > 1.2) {
+        ctx.strokeStyle = paint;
+        ctx.lineWidth = 0.15;
+        ctx.setLineDash([2, 2.5]);
+        ctx.beginPath();
+        ctx.arc(isl.x, isl.y, isl.outer - 0.35, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      const tree = treeSprite(Math.floor(hash01(Math.round(isl.x * 7 + isl.y * 3)) * 4));
+      const size = Math.min(isl.island * 1.3, 9);
+      ctx.drawImage(tree, isl.x - size / 2, isl.y - size / 2, size, size);
+    }
+    if (px > 2) {
+      ctx.fillStyle = paint;
+      ctx.fill(scene.giveWay);
+    }
+
     this.drawOverlay(sim, scene, opts.overlay);
     this.drawRoadworks(sim, g, px, now);
     this.drawSelection(sim, scene, opts);
@@ -266,7 +316,10 @@ export class Renderer {
     }
 
     // ---------------------------------------------------------- vehicles
+    const stops = sim.net.stops.size ? stopMarkers(sim) : [];
+    this.drawStopBays(stops, px);
     this.drawVehicles(sim, cam, alpha, view, px, now, shadowDir, shadowAlpha, dark, opts);
+    this.drawPedestrians(sim, alpha, view, px);
 
     // ---------------------------------------------------------- trees, buildings, street furniture
     for (const t of decor.trees) {
@@ -277,6 +330,7 @@ export class Renderer {
     }
     this.drawBuildings(decor, view, dark, now);
     this.drawStreetFurniture(sim, scene, view, px, dark);
+    this.drawStopSigns(sim, stops, px, opts);
 
     // ---------------------------------------------------------- night and dusk
     if (dark > 0.02) this.drawLighting(cam, dark);
@@ -291,7 +345,171 @@ export class Renderer {
     // ---------------------------------------------------------- labels and editor overlays
     if (opts.labels) this.drawLabels(sim, scene, cam, dark);
     this.worldTransform(cam);
+    if (opts.transit.show) this.drawLines(sim, stops, cam, opts);
     this.drawEditorOverlays(sim, cam, opts);
+    this.drawMarkers(cam, opts, now);
+  }
+
+  // ================================================================== transit, people, markers
+
+  private drawStopBays(stops: ReturnType<typeof stopMarkers>, px: number): void {
+    if (px < 1.5) return;
+    const ctx = this.ctx;
+    // A yellow box marking on the kerbside lane where buses stop.
+    ctx.strokeStyle = 'rgba(242,193,78,0.85)';
+    ctx.lineWidth = 0.18;
+    for (const m of stops) {
+      if (!m.kerb) continue;
+      ctx.save();
+      ctx.translate(m.kerb.x, m.kerb.y);
+      ctx.rotate(m.heading);
+      ctx.beginPath();
+      ctx.rect(-12, -1.3, 13, 2.6);
+      for (let x = -12; x < 1; x += 1.3) {
+        ctx.moveTo(x, 1.3);
+        ctx.lineTo(x + 0.65, -1.3);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private drawStopSigns(sim: Simulation, stops: ReturnType<typeof stopMarkers>, px: number, opts: RenderOptions): void {
+    const ctx = this.ctx;
+    const unit = 1 / Math.max(this.zoomCache, 0.01);
+    const selected = opts.selection?.kind === 'stop' ? opts.selection.id : -1;
+    const hovered = opts.hover?.kind === 'stop' ? opts.hover.id : -1;
+    for (const m of stops) {
+      const r = Math.max(1.3, 6 * unit);
+      const inDraft = opts.transit.draft.includes(m.stop.id);
+      ctx.fillStyle = m.place ? '#1f6fd1' : '#9aa0a6';
+      ctx.strokeStyle = m.stop.id === selected || inDraft ? '#ffd23f' : m.stop.id === hovered ? '#bfe3ff' : '#fff';
+      ctx.lineWidth = Math.max(0.3, (m.stop.id === selected || inDraft ? 2.5 : 1.5) * unit);
+      ctx.beginPath();
+      ctx.roundRect(m.x - r, m.y - r, r * 2, r * 2, r * 0.35);
+      ctx.fill();
+      ctx.stroke();
+      if (px > 2) {
+        // A tiny bus.
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(m.x - r * 0.55, m.y - r * 0.45, r * 1.1, r * 0.75);
+        ctx.fillStyle = '#1f6fd1';
+        ctx.fillRect(m.x - r * 0.42, m.y - r * 0.32, r * 0.84, r * 0.28);
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(m.x - r * 0.4, m.y + r * 0.32, r * 0.22, r * 0.18);
+        ctx.fillRect(m.x + r * 0.18, m.y + r * 0.32, r * 0.22, r * 0.18);
+      }
+      // Lines serving the stop, as coloured dots.
+      let k = 0;
+      for (const line of sim.net.lines.values()) {
+        if (!line.stops.includes(m.stop.id)) continue;
+        ctx.fillStyle = line.color;
+        ctx.beginPath();
+        ctx.arc(m.x - r + k * r * 0.7 + r * 0.35, m.y + r * 1.45, r * 0.32, 0, Math.PI * 2);
+        ctx.fill();
+        k++;
+      }
+    }
+  }
+
+  private drawLines(sim: Simulation, stops: ReturnType<typeof stopMarkers>, cam: Camera, opts: RenderOptions): void {
+    const ctx = this.ctx;
+    const unit = 1 / cam.zoom;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const line of sim.net.lines.values()) {
+      const focus = opts.transit.line === null || opts.transit.line === line.id;
+      ctx.globalAlpha = focus ? 0.85 : 0.25;
+      ctx.strokeStyle = line.color;
+      ctx.lineWidth = Math.max(1, 4 * unit);
+      for (const leg of lineRoute(sim, line)) {
+        if (leg.length < 2) continue;
+        ctx.beginPath();
+        leg.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+    // The line being drawn.
+    const draft = opts.transit.draft.map((id) => stops.find((m) => m.stop.id === id)).filter(Boolean) as ReturnType<typeof stopMarkers>;
+    if (draft.length) {
+      ctx.strokeStyle = '#ffd23f';
+      ctx.lineWidth = 3 * unit;
+      ctx.setLineDash([8 * unit, 6 * unit]);
+      ctx.beginPath();
+      draft.forEach((m, i) => (i ? ctx.lineTo(m.x, m.y) : ctx.moveTo(m.x, m.y)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      this.screenTransform();
+      ctx.font = '700 11px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      draft.forEach((m, i) => {
+        const p = cam.toScreen(m);
+        ctx.fillStyle = '#ffd23f';
+        ctx.beginPath();
+        ctx.arc(p.x + 12, p.y - 12, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#1b1f27';
+        ctx.fillText(String(i + 1), p.x + 12, p.y - 11.5);
+      });
+      this.worldTransform(cam);
+    }
+    ctx.lineCap = 'butt';
+  }
+
+  private drawPedestrians(sim: Simulation, alpha: number, view: ReturnType<Camera['viewport']>, px: number): void {
+    if (px < 1.2) return;
+    const ctx = this.ctx;
+    for (const p of sim.pedestrians.list) {
+      const x = lerp(p.px, p.x, alpha);
+      const y = lerp(p.py, p.y, alpha);
+      if (x < view.minX || x > view.maxX || y < view.minY || y > view.maxY) continue;
+      const walking = p.phase !== 'wait';
+      const swing = walking ? Math.sin((p.t / 0.7) * Math.PI) * 0.12 : 0;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(p.heading);
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.beginPath();
+      ctx.ellipse(0.08, 0.08, 0.32, 0.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Shoulders, then the head.
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.ellipse(swing, 0, 0.2, 0.34, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#3b2a20';
+      ctx.beginPath();
+      ctx.arc(0.02, 0, 0.14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private drawMarkers(cam: Camera, opts: RenderOptions, now: number): void {
+    if (!opts.markers.length) return;
+    const ctx = this.ctx;
+    this.screenTransform();
+    const pulse = (now % 1400) / 1400;
+    ctx.font = '700 12px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const m of opts.markers) {
+      const p = cam.toScreen(m);
+      ctx.strokeStyle = `rgba(229,72,77,${0.9 * (1 - pulse)})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 16 + pulse * 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#e5484d';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.fillText(m.label, p.x, p.y + 0.5);
+    }
+    this.worldTransform(cam);
   }
 
   // ================================================================== pieces
@@ -340,9 +558,19 @@ export class Renderer {
   private drawOverlay(sim: Simulation, scene: StaticScene, overlay: string): void {
     if (overlay === 'none') return;
     const ctx = this.ctx;
+    const zones = overlay === 'zones' ? sim.zoneMap() : null;
     for (const [id, shape] of scene.roadShapes) {
       const road = sim.net.roads.get(id);
       if (!road) continue;
+      if (zones) {
+        const mix = zones.get(id);
+        if (!mix) continue;
+        ctx.fillStyle = ZONE_COLORS[dominantZone(mix)];
+        ctx.globalAlpha = 0.35 + 0.4 * Math.max(mix.homes, mix.work, mix.shops);
+        ctx.fill(shape);
+        ctx.globalAlpha = 1;
+        continue;
+      }
       let value: number;
       if (overlay === 'traffic') {
         value = Math.max(sim.congestion(id, 0), road.oneWay ? 0 : sim.congestion(id, 1));
@@ -431,7 +659,7 @@ export class Renderer {
 
     // Planned path of the selected vehicle.
     const sv = sim.vehicles.find((v) => v.id === selected);
-    if (sv) this.drawRoute(sv);
+    if (sv) this.drawRoute(sv, sim);
 
     for (const v of sim.vehicles) {
       const x = lerp(v.px, v.x, alpha);
@@ -490,7 +718,29 @@ export class Renderer {
         }
       }
       if (v.disabled) this.drawIncident(v, L, W, now);
+      const flashing = v.siren || v.emergency?.state === 'onScene';
+      if (flashing) {
+        const phase = Math.floor(now / 160) % 2;
+        ctx.fillStyle = phase ? '#3b82ff' : '#ff3b3b';
+        ctx.fillRect(L / 2 - 1.75, phase ? -W / 2 + 0.3 : 0, 0.3, W / 2 - 0.3);
+      }
+      if (v.service && px > 6) {
+        // Line number on the roof.
+        const line = sim.net.lines.get(v.service.line);
+        if (line) {
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 1.3px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.rotate(Math.PI / 2);
+          ctx.fillText(line.name, 0, 0);
+        }
+      }
       ctx.restore();
+      if (flashing) {
+        const phase = Math.floor(now / 160) % 2;
+        this.lights.push({ kind: 'signal', x, y, angle: h, color: phase ? '#3b82ff' : '#ff3b3b' });
+      }
 
       // Lights for the night pass.
       if (dark > 0.02) {
@@ -548,8 +798,32 @@ export class Renderer {
     }
   }
 
-  private drawRoute(v: Vehicle): void {
+  private drawRoute(v: Vehicle, sim?: Simulation): void {
     const ctx = this.ctx;
+    if (sim && v.target) {
+      // The whole way to the destination, then a flag there.
+      const lane = v.connector ? v.connector.to : v.lane;
+      const groups = lane.road.id === v.target.roadId && lane.dir === v.target.dir ? [] : sim.router.path({ roadId: lane.road.id, dir: lane.dir }, v.target, sim.conditions);
+      const pts: Vec2[] = [{ x: v.x, y: v.y }];
+      if (v.connector) pts.push(lane.start);
+      pts.push(lane.end);
+      for (const g of groups) pts.push(g[0].start, g[0].end);
+      pts[pts.length - 1] = { x: v.target.x, y: v.target.y };
+      ctx.strokeStyle = 'rgba(70,180,255,0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+      ctx.stroke();
+      const t = v.target;
+      ctx.fillStyle = '#1f6fd1';
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 0.5;
+      ctx.stroke();
+    }
     // From the vehicle to a little way past its next junction.
     const turn = v.connector ?? v.next;
     const pts: Vec2[] = v.connector ? [] : [{ x: v.x, y: v.y }, v.lane.end];

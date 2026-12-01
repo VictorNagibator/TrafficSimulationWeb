@@ -1,17 +1,59 @@
+import { type Fix, applyFix } from '../engine/advisor';
+import type { BenchmarkInput, BenchmarkResult } from '../engine/benchmark';
+import { runBenchmark } from '../engine/benchmark';
+import { type ChallengeId, challengeById, changeCost, metricValue, starTargets, stars } from '../engine/challenges';
 import { MIN_ROAD_LENGTH } from '../engine/constants';
+import { demandProfile } from '../engine/demand';
 import { roadHalfWidth } from '../engine/geometry';
-import { type Vec2, angleOf, dist, fromAngle, sub, add } from '../engine/math';
-import type { BuildError, Endpoint, RoadPlan, RoadProps } from '../engine/network';
-import { applySave, parseSave, serialize } from '../engine/persistence';
+import { applyGreenWave, clearGreenWave } from '../engine/greenwave';
+import { type Vec2, angleOf, dist, fromAngle, rightNormal, sub, add } from '../engine/math';
+import type { BuildError, Endpoint, NetworkJSON, RoadPlan, RoadProps, SignalMode } from '../engine/network';
+import { type OverpassResponse, boxAround, importOsm, overpassQuery } from '../engine/osm';
+import { type SaveFile, applySave, parseSave, serialize } from '../engine/persistence';
+import { SHARE_PARAM, cityCodeFromHash, decodeCity, encodeCity } from '../engine/share';
 import { PRESETS, type PresetId } from '../engine/presets';
 import { type CitySettings, sanitizeSettings } from '../engine/settings';
 import { Simulation } from '../engine/simulation';
 import { Camera } from '../render/camera';
 import { type Overlay, Renderer, type Selection } from '../render/renderer';
-import { type Lang, STRINGS, type Strings, detectLang } from './i18n';
+import { stopMarkers } from '../render/transit';
+import type { WorkerRequest, WorkerResponse } from '../workers/benchmark.worker';
+import { type Lang, STRINGS, type Strings, detectLang, fmt } from './i18n';
 
-export type Tool = 'select' | 'road' | 'bulldoze';
-export type Panel = 'settings' | null;
+export type Tool = 'select' | 'road' | 'bulldoze' | 'transit';
+export type Panel = 'settings' | 'bottlenecks' | 'compare' | 'challenges' | 'osm' | null;
+
+export interface CompareState {
+  variant: { save: SaveFile; at: number } | null;
+  running: boolean;
+  progress: number;
+  results: BenchmarkResult[] | null;
+  minutes: number;
+}
+
+export interface ChallengeState {
+  id: ChallengeId;
+  initial: NetworkJSON;
+  baseline: number | null;
+  targets: [number, number, number] | null;
+  result: number | null;
+  resultStars: number | null;
+  running: boolean;
+  progress: number;
+}
+
+export interface Place {
+  name: string;
+  lat: number;
+  lon: number;
+}
+
+export interface OsmState {
+  query: string;
+  results: Place[] | null;
+  busy: 'search' | 'import' | null;
+  half: number;
+}
 
 export interface Toast {
   id: number;
@@ -43,11 +85,61 @@ export interface UIState {
   /** Bumped a few times a second so panels showing live data refresh. */
   tick: number;
   roadChainActive: boolean;
+  /** Real time (ms) the screen recording started, or null when not recording. */
+  recordingSince: number | null;
+  /** Stops clicked so far for a new bus line. */
+  transitDraft: number[];
+  compare: CompareState;
+  challenge: ChallengeState | null;
+  osm: OsmState;
+  /** Best stars per challenge. */
+  stars: Record<string, number>;
 }
 
 const SAVE_KEY = 'traffic-sim:v2:city';
 const PREFS_KEY = 'traffic-sim:v2:prefs';
+const VARIANT_KEY = 'traffic-sim:v2:variant';
+const STARS_KEY = 'traffic-sim:v2:stars';
+/** Same traffic for every measured variant. */
+const BENCH_SEED = 20240611;
 const GRID = 5;
+
+/** Public Overpass API servers; when one is busy the next is tried. */
+const OVERPASS_SERVERS = ['https://overpass-api.de/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+
+/** Runs an Overpass query, retrying busy servers with growing pauses as the service asks. */
+async function fetchOverpass(query: string): Promise<OverpassResponse> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const url = OVERPASS_SERVERS[attempt % OVERPASS_SERVERS.length];
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+      if (res.ok) return (await res.json()) as OverpassResponse;
+      lastError = new Error(String(res.status));
+      // Only busy or timed-out servers are worth asking again.
+      if (![429, 502, 503, 504].includes(res.status)) throw lastError;
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt % OVERPASS_SERVERS.length === OVERPASS_SERVERS.length - 1) await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+  }
+  throw lastError;
+}
+
+function download(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
 
 function storage(): Storage | null {
   try {
@@ -88,6 +180,8 @@ export class App {
   private shift = false;
   private space = false;
   preview: { plan: RoadPlan; lanes: number; oneWay: boolean } | null = null;
+  /** Numbered rings drawn on the map (bottlenecks). */
+  markers: { x: number; y: number; label: string }[] = [];
   moveGhost: { nodeId: number; pos: Vec2; ok: boolean } | null = null;
   snap: Vec2 | null = null;
 
@@ -116,7 +210,32 @@ export class App {
       canRedo: false,
       tick: 0,
       roadChainActive: false,
+      recordingSince: null,
+      transitDraft: [],
+      compare: { variant: this.loadVariant(), running: false, progress: 0, results: null, minutes: 3 },
+      challenge: null,
+      osm: { query: '', results: null, busy: null, half: 450 },
+      stars: this.loadStars(),
     };
+  }
+
+  private loadVariant(): CompareState['variant'] {
+    try {
+      const raw = storage()?.getItem(VARIANT_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw) as { save: string; at: number };
+      return { save: parseSave(data.save), at: data.at };
+    } catch {
+      return null;
+    }
+  }
+
+  private loadStars(): Record<string, number> {
+    try {
+      return JSON.parse(storage()?.getItem(STARS_KEY) ?? '{}');
+    } catch {
+      return {};
+    }
   }
 
   get t(): Strings {
@@ -162,6 +281,8 @@ export class App {
       this.loadPreset('grid', false);
       this.setState({ welcome: true });
     }
+    void this.openSharedCity();
+    window.addEventListener('hashchange', () => void this.openSharedCity());
     this.bindInput(canvas);
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('beforeunload', () => this.saveNow());
@@ -203,6 +324,12 @@ export class App {
           moveGhost: this.moveGhost,
           snap: this.snap,
           deleteMode: this.state.tool === 'bulldoze',
+          transit: {
+            draft: this.state.transitDraft,
+            show: this.state.tool === 'transit' || this.state.selection?.kind === 'line' || this.state.selection?.kind === 'stop',
+            line: this.state.selection?.kind === 'line' ? this.state.selection.id : null,
+          },
+          markers: this.markers,
         },
         now,
       );
@@ -256,12 +383,7 @@ export class App {
 
   exportFile(): void {
     const blob = new Blob([JSON.stringify(serialize(this.sim), null, 1)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `city-${new Date().toISOString().slice(0, 10)}.traffic.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    download(blob, `city-${new Date().toISOString().slice(0, 10)}.traffic.json`);
     this.setState({ menu: false });
   }
 
@@ -279,13 +401,93 @@ export class App {
     }
   }
 
+  // ================================================================ sharing and recording
+
+  /** Copies a link that contains the whole city. */
+  async shareLink(): Promise<void> {
+    this.setState({ menu: false });
+    try {
+      const code = await encodeCity(serialize(this.sim));
+      const url = `${location.origin}${location.pathname}${location.search}#${SHARE_PARAM}=${code}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        this.toast(this.t.linkCopied);
+      } catch {
+        // Clipboard blocked (insecure context or denied): show the link so it can be copied by hand.
+        prompt(this.t.linkCopyManually, url);
+      }
+    } catch {
+      this.toast(this.t.linkFailed, 'error');
+    }
+  }
+
+  /** Opens a city passed in the URL fragment, then removes it from the address bar. */
+  private async openSharedCity(): Promise<void> {
+    const code = cityCodeFromHash(location.hash);
+    if (!code) return;
+    try {
+      const save = await decodeCity(code);
+      this.pushHistory('shared');
+      applySave(this.sim, save);
+      this.renderer?.invalidate();
+      this.fit();
+      this.setState({ selection: null, menu: false, welcome: false, following: null });
+      this.toast(this.t.linkOpened);
+    } catch {
+      this.toast(this.t.linkBroken, 'error');
+    }
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
+  }
+
+  private recorder: MediaRecorder | null = null;
+
+  /** Saves what the map shows right now as a PNG. */
+  screenshot(): void {
+    this.canvas?.toBlob((blob) => {
+      if (blob) download(blob, `city-${stamp()}.png`);
+    }, 'image/png');
+  }
+
+  /** Starts or stops recording the map to a video file. */
+  toggleRecording(): void {
+    if (this.recorder) {
+      this.recorder.stop();
+      return;
+    }
+    if (!this.canvas || typeof MediaRecorder === 'undefined' || !this.canvas.captureStream) {
+      this.toast(this.t.recordUnsupported, 'error');
+      return;
+    }
+    const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+    const mimeType = types.find((m) => MediaRecorder.isTypeSupported(m));
+    const stream = this.canvas.captureStream(30);
+    const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: 8_000_000 });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data.size) chunks.push(e.data);
+    };
+    recorder.onstop = () => {
+      stream.getTracks().forEach((tr) => tr.stop());
+      this.recorder = null;
+      this.setState({ recordingSince: null });
+      const type = recorder.mimeType || mimeType || 'video/webm';
+      download(new Blob(chunks, { type }), `city-${stamp()}.${type.includes('mp4') ? 'mp4' : 'webm'}`);
+    };
+    recorder.start(1000);
+    this.recorder = recorder;
+    this.setState({ recordingSince: performance.now() });
+  }
+
   loadPreset(id: PresetId, record = true): void {
     if (record) this.pushHistory('preset');
     this.sim.net.clear();
     PRESETS[id].build(this.sim.net);
+    // Templates start with commuter trips, sized for the city.
+    this.sim.settings = sanitizeSettings({ ...this.sim.settings, trafficMode: 'trips', tripVehicles: Math.round(PRESETS[id].vehicles * 1.3) });
     this.sim.resetRuntime();
     this.sim.timeOfDay = 9.5;
-    this.sim.addVehicles(PRESETS[id].vehicles);
+    this.sim.addVehicles(Math.round(this.sim.settings.tripVehicles * demandProfile(this.sim.timeOfDay).total));
+    this.leaveChallenge(false);
     this.renderer?.invalidate();
     this.fit();
     this.setState({ selection: null, welcome: false, menu: false, following: null, tool: id === 'empty' ? 'road' : this.state.tool });
@@ -295,7 +497,7 @@ export class App {
     this.pushHistory('clear');
     this.sim.net.clear();
     this.sim.resetRuntime();
-    this.setState({ selection: null, menu: false, following: null });
+    this.setState({ selection: null, menu: false, following: null, transitDraft: [] });
   }
 
   // ================================================================ history
@@ -334,6 +536,7 @@ export class App {
   private afterHistoryJump(): void {
     this.lastHistoryKey = '';
     this.cancelChain();
+    this.state.transitDraft = this.state.transitDraft.filter((id) => this.sim.net.stops.has(id));
     this.validateSelection();
     this.setState({ canUndo: this.past.length > 0, canRedo: this.future.length > 0 });
   }
@@ -344,7 +547,9 @@ export class App {
     const exists =
       (sel.kind === 'road' && this.sim.net.roads.has(sel.id)) ||
       (sel.kind === 'node' && this.sim.net.nodes.has(sel.id)) ||
-      (sel.kind === 'vehicle' && this.sim.vehicles.some((v) => v.id === sel.id));
+      (sel.kind === 'vehicle' && this.sim.vehicles.some((v) => v.id === sel.id)) ||
+      (sel.kind === 'stop' && this.sim.net.stops.has(sel.id)) ||
+      (sel.kind === 'line' && this.sim.net.lines.has(sel.id));
     if (!exists) this.setState({ selection: null, following: this.state.following === sel.id ? null : this.state.following });
   }
 
@@ -368,7 +573,7 @@ export class App {
 
   setTool(tool: Tool): void {
     this.cancelChain();
-    this.setState({ tool, hover: null });
+    this.setState({ tool, hover: null, transitDraft: tool === 'transit' ? this.state.transitDraft : [], selection: tool === 'transit' ? null : this.state.selection });
   }
 
   toggleRunning(): void {
@@ -394,11 +599,19 @@ export class App {
       this.toast(this.t.noRoads, 'error');
       return;
     }
+    if (this.sim.settings.trafficMode === 'trips') {
+      // In the commuter model the buttons change how busy the city is.
+      const peak = this.sim.settings.tripVehicles + Math.round(n * 1.5);
+      this.updateSettings({ tripVehicles: peak });
+      this.toast(fmt(this.t.peakTraffic, { n: this.sim.settings.tripVehicles }));
+      return;
+    }
     const placed = this.sim.addVehicles(n);
     if (placed === 0) this.toast(this.t.noRoom, 'error');
   }
 
   removeVehicles(): void {
+    if (this.sim.settings.trafficMode === 'trips') this.updateSettings({ tripVehicles: 0 });
     this.sim.clearVehicles();
     this.setState({ following: null });
   }
@@ -443,11 +656,382 @@ export class App {
     this.setState({ selection: null });
   }
 
-  setControl(nodeId: number, control: 'priority' | 'signals'): void {
+  setControl(nodeId: number, control: 'priority' | 'signals' | 'roundabout'): void {
     this.pushHistory(`control:${nodeId}`);
     this.sim.net.setControl(nodeId, control);
     this.sim.syncGeometry();
     this.setState({});
+  }
+
+  setSignalMode(nodeId: number, mode: SignalMode): void {
+    this.pushHistory(`mode:${nodeId}`);
+    this.sim.net.setSignalMode(nodeId, mode);
+    this.setState({});
+  }
+
+  leaveGreenWave(nodeId: number): void {
+    this.pushHistory(`offset:${nodeId}`);
+    this.sim.net.setOffset(nodeId, undefined);
+    this.setState({});
+  }
+
+  greenWave(): void {
+    this.pushHistory('green-wave');
+    this.sim.syncGeometry();
+    const r = applyGreenWave(this.sim.net, this.sim.geometry, this.sim.settings.defaultGreenSeconds);
+    if (r.coordinated) this.toast(fmt(this.t.greenWaveDone, { n: r.coordinated, c: Math.round(r.cycle) }));
+    else this.toast(this.t.greenWaveNone, 'error');
+    this.setState({});
+  }
+
+  clearGreenWaves(): void {
+    this.pushHistory('green-wave-clear');
+    clearGreenWave(this.sim.net);
+    this.setState({});
+  }
+
+  forcePhase(nodeId: number, phase: number): void {
+    // A manual switch takes the signal out of its green wave.
+    if (this.sim.net.nodes.get(nodeId)?.offset !== undefined) this.leaveGreenWave(nodeId);
+    this.sim.signals.force(nodeId, phase);
+  }
+
+  /** Applies a remedy suggested by the bottleneck finder. */
+  applyFix(fix: Fix): void {
+    this.pushHistory(`fix:${JSON.stringify(fix)}`);
+    if (applyFix(this.sim, fix)) {
+      this.sim.syncGeometry();
+      this.toast(this.t.fixApplied);
+    } else this.toast(this.t.fixStale, 'error');
+    this.setState({});
+  }
+
+  /** Centres the map on a point and zooms in if needed. */
+  lookAt(p: Vec2, zoom = 2.2): void {
+    this.camera.x = p.x;
+    this.camera.y = p.y;
+    this.camera.zoom = Math.max(this.camera.zoom, zoom);
+    this.setState({ following: null });
+  }
+
+  callAmbulance(id: number): void {
+    const v = this.sim.vehicles.find((x) => x.id === id);
+    if (v) this.sim.callAmbulance(v);
+    this.setState({});
+  }
+
+  // ================================================================ public transport
+
+  /** Click with the transit tool: pick an existing stop or place a new one beside the road. */
+  private transitClick(screen: Vec2): void {
+    const stop = this.stopAt(screen);
+    if (stop !== null) {
+      this.addToDraft(stop);
+      return;
+    }
+    const p = this.camera.toWorld(screen);
+    const hit = this.sim.net.findRoadNear(p, 40);
+    if (!hit || hit.distance > roadHalfWidth(hit.road) + 14 / this.camera.zoom + 4) {
+      this.toast(this.t.stopNotOnRoad, 'error');
+      return;
+    }
+    const road = hit.road;
+    const a = this.sim.net.pos(road.a);
+    const b = this.sim.net.pos(road.b);
+    const ang = angleOf(sub(b, a));
+    // The side clicked decides the direction: buses stop on their right.
+    const n = rightNormal(ang);
+    const side = (p.x - hit.point.x) * n.x + (p.y - hit.point.y) * n.y >= 0 ? 1 : -1;
+    const heading = road.oneWay || side > 0 ? ang : ang + Math.PI;
+    const offset = roadHalfWidth(road) * 0.5;
+    const at = add(hit.point, { x: n.x * offset * (road.oneWay ? 0 : side), y: n.y * offset * (road.oneWay ? 0 : side) });
+    const h = Math.atan2(Math.sin(heading), Math.cos(heading));
+    if (!this.sim.placeStop({ id: -1, x: at.x, y: at.y, heading: h, name: '' })) {
+      this.toast(this.t.stopNotOnRoad, 'error');
+      return;
+    }
+    this.pushHistory('');
+    this.addToDraft(this.sim.net.addStop(at, h).id);
+  }
+
+  private addToDraft(stop: number): void {
+    const draft = this.state.transitDraft;
+    if (draft[draft.length - 1] === stop) return;
+    this.setState({ transitDraft: [...draft, stop], selection: null });
+  }
+
+  /** The stop under the cursor, if any. */
+  stopAt(screen: Vec2): number | null {
+    const p = this.camera.toWorld(screen);
+    const r = Math.max(3, 12 / this.camera.zoom);
+    let best: { id: number; d: number } | null = null;
+    for (const m of stopMarkers(this.sim)) {
+      const d = Math.hypot(m.x - p.x, m.y - p.y);
+      if (d < r && (!best || d < best.d)) best = { id: m.stop.id, d };
+    }
+    return best?.id ?? null;
+  }
+
+  createLine(): void {
+    const draft = this.state.transitDraft;
+    if (draft.length < 2) return;
+    this.pushHistory('line');
+    const line = this.sim.net.addLine(draft, 2);
+    this.setState({ transitDraft: [], selection: line ? { kind: 'line', id: line.id } : null });
+  }
+
+  cancelDraft(): void {
+    this.setState({ transitDraft: [] });
+  }
+
+  updateLine(id: number, patch: { name?: string; buses?: number; color?: string }): void {
+    this.pushHistory(`line:${id}:${Object.keys(patch).join(',')}`);
+    this.sim.net.updateLine(id, patch);
+    this.setState({});
+  }
+
+  deleteLine(id: number): void {
+    this.pushHistory(`del-line:${id}`);
+    this.sim.net.removeLine(id);
+    this.setState({ selection: null });
+  }
+
+  renameStop(id: number, name: string): void {
+    this.pushHistory(`stop:${id}`);
+    this.sim.net.renameStop(id, name);
+    this.setState({});
+  }
+
+  deleteStop(id: number): void {
+    this.pushHistory(`del-stop:${id}`);
+    this.sim.net.removeStop(id);
+    this.setState({ selection: null, transitDraft: this.state.transitDraft.filter((s) => s !== id) });
+  }
+
+  // ================================================================ measuring (worker)
+
+  private worker: Worker | null = null;
+  private jobId = 0;
+  private jobs = new Map<number, { resolve: (r: BenchmarkResult[]) => void; reject: (e: Error) => void; progress: (p: number) => void }>();
+
+  /** Runs headless benchmarks in a worker (or right here when workers are unavailable). */
+  private measure(runs: BenchmarkInput[], progress: (p: number) => void): Promise<BenchmarkResult[]> {
+    if (typeof Worker === 'undefined') return Promise.resolve(runs.map((r) => runBenchmark(r)));
+    if (!this.worker) {
+      this.worker = new Worker(new URL('../workers/benchmark.worker.ts', import.meta.url), { type: 'module' });
+      this.worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
+        const job = this.jobs.get(e.data.id);
+        if (!job) return;
+        if (e.data.type === 'progress') job.progress(e.data.share);
+        else {
+          this.jobs.delete(e.data.id);
+          if (e.data.type === 'done') job.resolve(e.data.results);
+          else job.reject(new Error(e.data.message));
+        }
+      };
+      this.worker.onerror = () => {
+        for (const job of this.jobs.values()) job.reject(new Error('worker'));
+        this.jobs.clear();
+        this.worker = null;
+      };
+    }
+    const id = ++this.jobId;
+    return new Promise((resolve, reject) => {
+      this.jobs.set(id, { resolve, reject, progress });
+      this.worker!.postMessage({ id, runs } satisfies WorkerRequest);
+    });
+  }
+
+  /** Conditions for a fair comparison: same traffic, dry weather, no incidents. */
+  private benchInput(label: string, save: SaveFile, minutes: number): BenchmarkInput {
+    const s = this.sim.settings;
+    const wander = this.sim.vehicles.filter((v) => !v.service && !v.emergency).length;
+    return {
+      label,
+      save,
+      minutes,
+      seed: BENCH_SEED,
+      settings: { ...s, weatherMode: 'clear', accidentPercentPerMinute: 0, breakdownPercentPerMinute: 0, roadWear: false, dayNightCycle: false },
+      vehicles: s.trafficMode === 'trips' ? s.tripVehicles : Math.max(wander, 1),
+      timeOfDay: this.sim.timeOfDay,
+    };
+  }
+
+  private setCompare(patch: Partial<CompareState>): void {
+    this.setState({ compare: { ...this.state.compare, ...patch } });
+  }
+
+  saveVariant(): void {
+    const save = serialize(this.sim);
+    const at = Date.now();
+    try {
+      storage()?.setItem(VARIANT_KEY, JSON.stringify({ save: JSON.stringify(save), at }));
+    } catch {
+      /* ignore */
+    }
+    this.setCompare({ variant: { save, at }, results: null });
+    this.toast(this.t.variantSaved);
+  }
+
+  restoreVariant(): void {
+    const v = this.state.compare.variant;
+    if (!v) return;
+    this.pushHistory('restore-variant');
+    applySave(this.sim, v.save);
+    this.renderer?.invalidate();
+    this.setState({ selection: null, following: null });
+  }
+
+  async runCompare(): Promise<void> {
+    const c = this.state.compare;
+    if (!c.variant || c.running) return;
+    this.setCompare({ running: true, progress: 0, results: null });
+    try {
+      const results = await this.measure([this.benchInput('A', c.variant.save, c.minutes), this.benchInput('B', serialize(this.sim), c.minutes)], (p) =>
+        this.setCompare({ progress: p }),
+      );
+      this.setCompare({ running: false, results });
+    } catch {
+      this.setCompare({ running: false });
+      this.toast(this.t.workerFailed, 'error');
+    }
+  }
+
+  // ================================================================ challenges
+
+  private setChallenge(patch: Partial<ChallengeState>): void {
+    if (this.state.challenge) this.setState({ challenge: { ...this.state.challenge, ...patch } });
+  }
+
+  private challengeInput(save: SaveFile): BenchmarkInput | null {
+    const ch = this.state.challenge && challengeById(this.state.challenge.id);
+    if (!ch) return null;
+    return { label: ch.id, save, minutes: ch.minutes, seed: ch.seed, settings: ch.settings, vehicles: ch.vehicles, timeOfDay: ch.timeOfDay };
+  }
+
+  async startChallenge(id: ChallengeId): Promise<void> {
+    const ch = challengeById(id);
+    if (!ch) return;
+    this.pushHistory('challenge');
+    this.sim.net.clear();
+    ch.build(this.sim.net);
+    this.sim.settings = sanitizeSettings({ ...this.sim.settings, ...ch.settings, tripVehicles: ch.vehicles });
+    this.sim.resetRuntime();
+    this.sim.timeOfDay = ch.timeOfDay;
+    this.sim.addVehicles(ch.settings.trafficMode === 'trips' ? Math.round(ch.vehicles * demandProfile(ch.timeOfDay).total) : ch.vehicles);
+    this.renderer?.invalidate();
+    this.fit();
+    const initial = this.sim.net.toJSON();
+    this.setState({
+      challenge: { id, initial, baseline: null, targets: null, result: null, resultStars: null, running: true, progress: 0 },
+      panel: 'challenges',
+      selection: null,
+      welcome: false,
+      menu: false,
+    });
+    try {
+      const [r] = await this.measure([this.challengeInput(serialize(this.sim))!], (p) => this.setChallenge({ progress: p }));
+      if (this.state.challenge?.id !== id) return;
+      const baseline = metricValue(ch.metric, r);
+      this.setChallenge({ baseline, targets: starTargets(ch.metric, baseline), running: false });
+    } catch {
+      this.setChallenge({ running: false });
+      this.toast(this.t.workerFailed, 'error');
+    }
+  }
+
+  /** Money spent on the current challenge so far. */
+  challengeSpent(): number {
+    const c = this.state.challenge;
+    return c ? changeCost(c.initial, this.sim.net).total : 0;
+  }
+
+  async runChallengeTest(): Promise<void> {
+    const c = this.state.challenge;
+    const ch = c && challengeById(c.id);
+    if (!c || !ch || c.running || !c.targets) return;
+    if (this.challengeSpent() > ch.budget) {
+      this.toast(this.t.overBudget, 'error');
+      return;
+    }
+    this.setChallenge({ running: true, progress: 0, result: null, resultStars: null });
+    try {
+      const [r] = await this.measure([this.challengeInput(serialize(this.sim))!], (p) => this.setChallenge({ progress: p }));
+      if (this.state.challenge?.id !== c.id) return;
+      const value = metricValue(ch.metric, r);
+      const earned = stars(ch.metric, value, c.targets);
+      const best = { ...this.state.stars };
+      if (earned > (best[c.id] ?? 0)) {
+        best[c.id] = earned;
+        try {
+          storage()?.setItem(STARS_KEY, JSON.stringify(best));
+        } catch {
+          /* ignore */
+        }
+      }
+      this.setState({ stars: best });
+      this.setChallenge({ running: false, result: value, resultStars: earned });
+    } catch {
+      this.setChallenge({ running: false });
+      this.toast(this.t.workerFailed, 'error');
+    }
+  }
+
+  leaveChallenge(update = true): void {
+    if (!this.state.challenge) return;
+    if (update) this.setState({ challenge: null });
+    else this.state = { ...this.state, challenge: null };
+  }
+
+  // ================================================================ OpenStreetMap
+
+  private setOsm(patch: Partial<OsmState>): void {
+    this.setState({ osm: { ...this.state.osm, ...patch } });
+  }
+
+  async searchPlaces(query: string): Promise<void> {
+    const q = query.trim();
+    if (!q) return;
+    this.setOsm({ query: q, busy: 'search', results: null });
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q=${encodeURIComponent(q)}&accept-language=${this.state.lang}`;
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = (await res.json()) as { display_name: string; lat: string; lon: string }[];
+      this.setOsm({ busy: null, results: data.map((d) => ({ name: d.display_name, lat: Number(d.lat), lon: Number(d.lon) })) });
+    } catch {
+      this.setOsm({ busy: null, results: [] });
+      this.toast(this.t.osmFailed, 'error');
+    }
+  }
+
+  async importPlace(place: Place): Promise<void> {
+    this.setOsm({ busy: 'import' });
+    try {
+      const data = await fetchOverpass(overpassQuery(boxAround(place.lat, place.lon, this.state.osm.half)));
+      this.pushHistory('osm');
+      this.sim.net.clear();
+      const report = importOsm(this.sim.net, data, { lat: place.lat, lon: place.lon });
+      if (!this.sim.net.roads.size) {
+        this.setOsm({ busy: null });
+        this.toast(this.t.osmNothing, 'error');
+        this.undo();
+        return;
+      }
+      let laneMetres = 0;
+      for (const r of this.sim.net.roads.values()) laneMetres += this.sim.net.roadLength(r) * r.lanes * (r.oneWay ? 1 : 2);
+      this.sim.settings = sanitizeSettings({ ...this.sim.settings, trafficMode: 'trips', tripVehicles: Math.round(Math.min(900, Math.max(40, laneMetres / 45))) });
+      this.sim.resetRuntime();
+      this.sim.addVehicles(Math.round(this.sim.settings.tripVehicles * demandProfile(this.sim.timeOfDay).total));
+      this.renderer?.invalidate();
+      this.fit();
+      this.leaveChallenge(false);
+      this.setState({ panel: null, selection: null, following: null, osm: { ...this.state.osm, busy: null } });
+      this.toast(fmt(this.t.osmDone, { roads: this.sim.net.roads.size, skipped: report.skipped }));
+    } catch {
+      this.setOsm({ busy: null });
+      this.toast(this.t.osmFailed, 'error');
+    }
   }
 
   setPhaseGreen(nodeId: number, phase: number, seconds: number): void {
@@ -475,6 +1059,8 @@ export class App {
     if (!sel) return;
     if (sel.kind === 'road') this.deleteRoad(sel.id);
     else if (sel.kind === 'node') this.deleteNode(sel.id);
+    else if (sel.kind === 'stop') this.deleteStop(sel.id);
+    else if (sel.kind === 'line') this.deleteLine(sel.id);
     else this.removeVehicle(sel.id);
   }
 
@@ -511,6 +1097,8 @@ export class App {
       const v = this.sim.vehicleAt(p, 3 * px);
       if (v) return { kind: 'vehicle', id: v.id };
     }
+    const stop = this.stopAt(screen);
+    if (stop !== null) return { kind: 'stop', id: stop };
     let bestNode: { id: number; d: number } | null = null;
     for (const j of this.sim.geometry.junctions.values()) {
       const d = dist(p, j.position);
@@ -600,7 +1188,8 @@ export class App {
     if (!hit) return;
     if (hit.kind === 'vehicle') this.removeVehicle(hit.id);
     else if (hit.kind === 'node') this.deleteNode(hit.id);
-    else this.deleteRoad(hit.id);
+    else if (hit.kind === 'stop') this.deleteStop(hit.id);
+    else if (hit.kind === 'road') this.deleteRoad(hit.id);
   }
 
   private bindInput(canvas: HTMLCanvasElement): void {
@@ -715,6 +1304,7 @@ export class App {
     if (e.button !== 0) return;
     if (this.state.tool === 'road') this.roadClick(p);
     else if (this.state.tool === 'bulldoze') this.bulldoze(p);
+    else if (this.state.tool === 'transit') this.transitClick(p);
     else this.select(this.hitTest(p));
   }
 
@@ -747,6 +1337,7 @@ export class App {
     switch (e.code) {
       case 'Escape':
         if (this.chainStart) this.cancelChain();
+        else if (this.state.transitDraft.length) this.cancelDraft();
         else if (this.state.help || this.state.menu || this.state.panel) this.setState({ help: false, menu: false, panel: null });
         else if (this.state.tool !== 'select') this.setTool('select');
         else this.setState({ selection: null, following: null });
@@ -760,8 +1351,18 @@ export class App {
         this.setTool('road');
         break;
       case 'KeyX':
-      case 'Digit3':
+      case 'Digit4':
         this.setTool('bulldoze');
+        break;
+      case 'KeyB':
+      case 'Digit3':
+        this.setTool('transit');
+        break;
+      case 'KeyZ':
+        this.setOverlay('zones');
+        break;
+      case 'Enter':
+        if (this.state.tool === 'transit' && this.state.transitDraft.length >= 2) this.createLine();
         break;
       case 'Delete':
       case 'Backspace':
