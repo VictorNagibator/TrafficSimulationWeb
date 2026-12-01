@@ -5,6 +5,8 @@ draw a city out of roads and junctions, fill it with traffic and watch it flow â
 browser, with a new driving model, coordinated traffic lights, a living city around the roads,
 day and night, rain, and an interface in Russian and English.
 
+**Live demo: https://victornagibator.github.io/TrafficSimulationWeb/**
+
 Everything runs client-side: a TypeScript simulation engine, a Canvas 2D renderer and a small
 Preact interface. No server, no account; the city is saved in the browser and can be exported to
 a file.
@@ -49,6 +51,7 @@ npm run preview    # serve the production build
 ```
 
 The production build is a static site (`dist/`), so it can be hosted anywhere that serves files.
+Every push to `main` is deployed to GitHub Pages by `.github/workflows/pages.yml`.
 
 ---
 
