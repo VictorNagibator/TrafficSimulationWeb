@@ -65,6 +65,13 @@ export interface StaticScene {
   wear: Wear[];
   lamps: Lamp[];
   deadEndNoExit: Vec2[];
+  /** Red surface of bus lanes, and where to paint "BUS". */
+  busLanes: Path2D;
+  busMarks: { x: number; y: number; angle: number }[];
+  /** Central islands of roundabouts. */
+  islands: { x: number; y: number; island: number; outer: number; radius: number }[];
+  /** Give-way triangles at roundabout entries. */
+  giveWay: Path2D;
 }
 
 const pt = (p: Path2D, v: Vec2, first: boolean) => (first ? p.moveTo(v.x, v.y) : p.lineTo(v.x, v.y));
@@ -128,6 +135,17 @@ export function junctionOutline(j: Junction, margin: number, path = new Path2D()
     else path.lineTo(b.left.x, b.left.y);
   }
   path.closePath();
+  if (j.roundabout) {
+    // The circular carriageway, wound the same way as the outline so the two merge when filled.
+    let area = 0;
+    const pts = corners.flatMap((c) => [c.left, c.right]);
+    for (let i = 0; i < pts.length; i++) area += cross(pts[i], pts[(i + 1) % pts.length]);
+    const r = j.roundabout.outer + margin;
+    const { x, y } = j.roundabout.centre;
+    path.moveTo(x + r, y);
+    path.arc(x, y, r, 0, Math.PI * 2, area < 0);
+    path.closePath();
+  }
   return path;
 }
 
@@ -199,6 +217,10 @@ export function buildScene(geometry: Geometry): StaticScene {
   const wear: Wear[] = [];
   const lamps: Lamp[] = [];
   const deadEndNoExit: Vec2[] = [];
+  const busLanes = new Path2D();
+  const busMarks: { x: number; y: number; angle: number }[] = [];
+  const islands: StaticScene['islands'] = [];
+  const giveWay = new Path2D();
 
   for (const g of geometry.roads.values()) {
     const road = g.road;
@@ -228,6 +250,16 @@ export function buildScene(geometry: Geometry): StaticScene {
     }
     line(edges, g.halfWidth - 0.3);
     line(edges, -(g.halfWidth - 0.3));
+
+    // Bus lanes: the rightmost lane of each direction.
+    for (const lane of [g.forward[0], g.backward[0]]) {
+      if (!lane?.reserved) continue;
+      const ln = rightNormal(lane.heading);
+      const ld = fromAngle(lane.heading);
+      const w = LANE_WIDTH / 2 - 0.15;
+      quad(busLanes, add(lane.start, scale(ln, -w)), add(lane.end, scale(ln, -w)), add(lane.end, scale(ln, w)), add(lane.start, scale(ln, w)));
+      for (let at = 20; at < lane.length - 15; at += 45) busMarks.push({ ...add(lane.start, scale(ld, at)), angle: lane.heading });
+    }
 
     // One-way arrows.
     if (road.oneWay && g.length > 30) {
@@ -293,8 +325,22 @@ export function buildScene(geometry: Geometry): StaticScene {
       const first = ap.lanes[0];
       const dir = fromAngle(ap.heading);
       const n = rightNormal(ap.heading);
-      // Stop lines and crossings at real junctions.
-      if (j.crossings) {
+      // Give way to the ring: triangles across the entry instead of a stop line.
+      if (j.roundabout) {
+        const [r, l] = ap.stopLine;
+        const across = sub(l, r);
+        const len = Math.hypot(across.x, across.y);
+        const u = scale(across, 1 / Math.max(len, 1e-6));
+        for (let t = 0.3; t + 0.6 <= len; t += 0.9) {
+          const a = add(r, scale(u, t));
+          const b = add(r, scale(u, t + 0.6));
+          const tip = add(add(a, scale(u, 0.3)), scale(dir, -0.9));
+          giveWay.moveTo(a.x, a.y);
+          giveWay.lineTo(b.x, b.y);
+          giveWay.lineTo(tip.x, tip.y);
+          giveWay.closePath();
+        }
+      } else if (j.crossings) {
         const [r, l] = ap.stopLine;
         const back = scale(dir, -0.25);
         quad(stopLines, add(r, back), add(l, back), add(l, scale(dir, 0.25)), add(r, scale(dir, 0.25)));
@@ -322,6 +368,7 @@ export function buildScene(geometry: Geometry): StaticScene {
       }
     }
     if (j.deadEnd && j.connectors.length === 0) deadEndNoExit.push(j.position);
+    if (j.roundabout) islands.push({ x: j.position.x, y: j.position.y, island: j.roundabout.island, outer: j.roundabout.outer, radius: j.roundabout.radius });
   }
 
   return {
@@ -345,6 +392,10 @@ export function buildScene(geometry: Geometry): StaticScene {
     wear,
     lamps,
     deadEndNoExit,
+    busLanes,
+    busMarks,
+    islands,
+    giveWay,
   };
 }
 

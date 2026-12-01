@@ -3,6 +3,16 @@ import { useRef } from 'preact/hooks';
 import { MAX_LANES, MAX_SPEED_LIMIT, MIN_SPEED_LIMIT } from '../engine/constants';
 import type { PresetId } from '../engine/presets';
 import {
+  IconAlert,
+  IconBus,
+  IconCamera,
+  IconCompare,
+  IconGlobe,
+  IconLayers,
+  IconLink,
+  IconRecord,
+  IconStop,
+  IconTrophy,
   IconBulldoze,
   IconCarPlus,
   IconCarX,
@@ -30,6 +40,7 @@ import {
   IconUndo,
   IconUpload,
 } from './icons';
+import { ZONE_COLORS } from '../render/renderer';
 import { fmtTime, isNight } from './panels';
 import { IconButton, Segmented, Slider, Toggle, useApp } from './widgets';
 
@@ -78,8 +89,28 @@ export function TopBar(): JSX.Element {
         <IconButton title={t.overlayQuality} kbd="Q" active={s.overlay === 'quality'} onClick={() => app.setOverlay('quality')}>
           <IconQuality />
         </IconButton>
+        <IconButton title={t.overlayZones} kbd="Z" active={s.overlay === 'zones'} onClick={() => app.setOverlay('zones')}>
+          <IconLayers />
+        </IconButton>
         <IconButton title={t.labels} kbd="N" active={s.labels} onClick={() => app.toggleLabels()}>
           <IconLabel />
+        </IconButton>
+        <span class="divider" />
+        <IconButton title={t.bottlenecks} active={s.panel === 'bottlenecks'} onClick={() => app.setState({ panel: s.panel === 'bottlenecks' ? null : 'bottlenecks', selection: null })}>
+          <IconAlert />
+        </IconButton>
+        <IconButton title={t.compare} active={s.panel === 'compare'} onClick={() => app.setState({ panel: s.panel === 'compare' ? null : 'compare', selection: null })}>
+          <IconCompare />
+        </IconButton>
+        <IconButton title={t.challenges} active={s.panel === 'challenges'} onClick={() => app.setState({ panel: s.panel === 'challenges' ? null : 'challenges', selection: null })}>
+          <IconTrophy />
+        </IconButton>
+        <span class="divider" />
+        <IconButton title={s.recordingSince !== null ? t.stopRecording : t.record} active={s.recordingSince !== null} danger={s.recordingSince !== null} onClick={() => app.toggleRecording()}>
+          {s.recordingSince !== null ? <IconStop /> : <IconRecord />}
+        </IconButton>
+        <IconButton title={t.screenshot} onClick={() => app.screenshot()}>
+          <IconCamera />
         </IconButton>
         <span class="divider" />
         <button class="lang" title={t.language} onClick={() => app.setLang(s.lang === 'ru' ? 'en' : 'ru')}>
@@ -106,6 +137,12 @@ export function CityMenu(): JSX.Element | null {
       <h3>{t.presets}</h3>
       <PresetList />
       <div class="menu-actions">
+        <button class="btn" onClick={() => void app.shareLink()}>
+          <IconLink size={16} /> {t.shareLink}
+        </button>
+        <button class="btn" onClick={() => app.setState({ panel: 'osm', menu: false, selection: null })}>
+          <IconGlobe size={16} /> {t.osmTitle}
+        </button>
         <button class="btn" onClick={() => app.exportFile()}>
           <IconDownload size={16} /> {t.exportFile}
         </button>
@@ -201,6 +238,9 @@ export function Toolbar(): JSX.Element {
       <IconButton title={t.toolRoad} kbd="R" active={s.tool === 'road'} onClick={() => app.setTool('road')}>
         <IconRoad />
       </IconButton>
+      <IconButton title={t.toolTransit} kbd="B" active={s.tool === 'transit'} onClick={() => app.setTool('transit')}>
+        <IconBus />
+      </IconButton>
       <IconButton title={t.toolBulldoze} kbd="X" active={s.tool === 'bulldoze'} danger onClick={() => app.setTool('bulldoze')}>
         <IconBulldoze />
       </IconButton>
@@ -271,10 +311,19 @@ export function StatsCard(): JSX.Element {
             {st.averageSpeed.toFixed(0)} <small>{t.kmh}</small>
           </b>
         </div>
-        <div>
-          <span>{t.throughput}</span>
-          <b>{st.throughput.toFixed(0)}</b>
-        </div>
+        {app.sim.settings.trafficMode === 'trips' ? (
+          <div title={`${t.tripsDone}: ${st.tripsDone}`}>
+            <span>{t.avgTrip}</span>
+            <b>
+              {st.tripMinutes ? st.tripMinutes.toFixed(1) : '—'} <small>{t.min}</small>
+            </b>
+          </div>
+        ) : (
+          <div>
+            <span>{t.throughput}</span>
+            <b>{st.throughput.toFixed(0)}</b>
+          </div>
+        )}
       </div>
       <svg class="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-hidden="true">
         <path d={`${path}L${w},${h}L0,${h}Z`} class="area" />
@@ -290,6 +339,16 @@ export function StatsCard(): JSX.Element {
         <span>
           <i class="dot bad" /> {t.incidents} {st.disabled}
         </span>
+        {st.pedestrians > 0 && (
+          <span>
+            {t.pedestriansNow} {st.pedestrians}
+          </span>
+        )}
+        {app.sim.settings.trafficMode === 'trips' && (
+          <span title={t.peakVehicles}>
+            {t.tripsDone} {st.tripsDone}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -327,7 +386,8 @@ export function Hint(): JSX.Element | null {
   const app = useApp();
   const t = app.t;
   const s = app.state;
-  const text = s.tool === 'road' ? (s.roadChainActive ? t.hintRoadEnd : t.hintRoadStart) : s.tool === 'bulldoze' ? t.hintBulldoze : s.selection ? null : t.hintSelect;
+  const text =
+    s.tool === 'road' ? (s.roadChainActive ? t.hintRoadEnd : t.hintRoadStart) : s.tool === 'bulldoze' ? t.hintBulldoze : s.tool === 'transit' ? t.hintTransit : s.selection ? null : t.hintSelect;
   if (!text || s.welcome || s.panel || s.selection) return null;
   return <div class="hint">{text}</div>;
 }
@@ -397,6 +457,37 @@ export function Welcome(): JSX.Element | null {
         <p>{t.welcomeText}</p>
         <PresetList />
       </div>
+    </div>
+  );
+}
+
+export function RecordingBadge(): JSX.Element | null {
+  const app = useApp();
+  const since = app.state.recordingSince;
+  if (since === null) return null;
+  const secs = Math.floor((performance.now() - since) / 1000);
+  return (
+    <button class="rec-badge" onClick={() => app.toggleRecording()} title={app.t.stopRecording}>
+      <i /> REC {String(Math.floor(secs / 60)).padStart(2, '0')}:{String(secs % 60).padStart(2, '0')}
+    </button>
+  );
+}
+
+export function ZoneLegend(): JSX.Element | null {
+  const app = useApp();
+  const t = app.t;
+  if (app.state.overlay !== 'zones') return null;
+  return (
+    <div class="panel zone-legend">
+      <span>
+        <i style={{ background: ZONE_COLORS.homes }} /> {t.zoneHomes}
+      </span>
+      <span>
+        <i style={{ background: ZONE_COLORS.work }} /> {t.zoneWork}
+      </span>
+      <span>
+        <i style={{ background: ZONE_COLORS.shops }} /> {t.zoneShops}
+      </span>
     </div>
   );
 }

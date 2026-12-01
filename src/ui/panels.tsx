@@ -1,7 +1,8 @@
 import type { JSX } from 'preact';
 import { MAX_LANES, MAX_SPEED_LIMIT, MIN_SPEED_LIMIT } from '../engine/constants';
 import { daylight } from '../render/renderer';
-import { IconClose, IconEye, IconSignal, IconSwap, IconTrash, IconWrench } from './icons';
+import { IconClose, IconEye, IconSiren, IconSignal, IconSwap, IconTrash, IconWrench } from './icons';
+import { fmt } from './i18n';
 import { Bar, Section, Segmented, Slider, Stat, Toggle, useApp } from './widgets';
 
 const fmtTime = (h: number) => {
@@ -64,6 +65,11 @@ export function RoadPanel({ id }: { id: number }): JSX.Element | null {
         options={Array.from({ length: MAX_LANES }, (_, i) => ({ value: i + 1, label: String(i + 1) }))}
         onChange={(v) => app.updateRoad(id, { lanes: v })}
       />
+      {road.lanes >= 2 ? (
+        <Toggle label={t.busLane} checked={Boolean(road.busLane)} onChange={(v) => app.updateRoad(id, { busLane: v })} />
+      ) : (
+        <p class="note">{t.busLaneNeedsTwo}</p>
+      )}
       <Slider label={t.speedLimit} value={road.speedLimit} min={MIN_SPEED_LIMIT} max={MAX_SPEED_LIMIT} step={10} format={(v) => `${v} ${t.kmh}`} onInput={(v) => app.updateRoad(id, { speedLimit: v })} />
       <Slider label={t.quality} value={Math.round(road.quality * 100)} min={5} max={100} format={(v) => `${v}%`} onInput={(v) => app.updateRoad(id, { quality: v / 100 })} />
       <Bar value={road.quality} />
@@ -111,9 +117,31 @@ export function JunctionPanel({ id }: { id: number }): JSX.Element | null {
           options={[
             { value: 'priority', label: t.controlPriority },
             { value: 'signals', label: t.controlSignals },
+            ...(j.degree >= 3 ? [{ value: 'roundabout' as const, label: t.controlRoundabout }] : []),
           ]}
           onChange={(v) => app.setControl(id, v)}
         />
+      )}
+      {node.control === 'roundabout' && <p class="note">{t.roundaboutHint}</p>}
+      {node.control === 'signals' && st && (
+        <Segmented
+          label={t.signalMode}
+          value={node.signalMode ?? 'fixed'}
+          options={[
+            { value: 'fixed', label: t.modeFixed },
+            { value: 'adaptive', label: t.modeAdaptive },
+          ]}
+          onChange={(v) => app.setSignalMode(id, v)}
+        />
+      )}
+      {node.control === 'signals' && node.signalMode === 'adaptive' && <p class="note">{t.adaptiveHint}</p>}
+      {node.control === 'signals' && node.offset !== undefined && node.signalMode !== 'adaptive' && (
+        <div class="note-row">
+          <p class="note">{fmt(t.inGreenWave, { s: node.offset.toFixed(1) })}</p>
+          <button class="btn small" onClick={() => app.leaveGreenWave(id)}>
+            {t.leaveWave}
+          </button>
+        </div>
       )}
       {node.control === 'signals' && st && (
         <Section title={t.phases}>
@@ -134,7 +162,7 @@ export function JunctionPanel({ id }: { id: number }): JSX.Element | null {
                 </div>
                 <Slider label={t.green} value={green} min={5} max={120} format={(v) => `${v} ${t.s}`} onInput={(v) => app.setPhaseGreen(id, i, v)} />
                 {!current && (
-                  <button class="btn small" onClick={() => app.sim.signals.force(id, i)}>
+                  <button class="btn small" onClick={() => app.forcePhase(id, i)}>
                     <IconSignal size={14} /> {t.forceGreen}
                   </button>
                 )}
@@ -157,6 +185,9 @@ export function VehiclePanel({ id }: { id: number }): JSX.Element | null {
   if (!v) return null;
   let status: string;
   if (v.disabled) status = v.disabled.kind === 'accident' ? t.st_accident : t.st_breakdown;
+  else if (v.service && v.service.dwell > 0) status = t.st_atStop;
+  else if (v.emergency) status = t[`st_${v.emergency.state}` as const];
+  else if (v.yielding) status = t.makingWay;
   else if (v.connector) status = t.st_junction;
   else if (v.v > 0.5) status = t.st_driving;
   else if (v.hold && v.lane.vehicles[v.lane.vehicles.length - 1] === v) status = t[`st_${v.hold}` as const];
@@ -182,10 +213,34 @@ export function VehiclePanel({ id }: { id: number }): JSX.Element | null {
         <Stat label={t.turnNext} value={turn ? t[`turn_${turn}` as const] : '—'} />
         <Stat label={t.distance} value={v.odometer > 1000 ? `${(v.odometer / 1000).toFixed(2)} km` : `${Math.round(v.odometer)} ${t.m}`} />
         <Stat label={t.speedLimit} value={`${road.speedLimit} ${t.kmh}`} />
+        {v.trip && <Stat label={t.trip} value={t[`purpose_${v.trip.purpose}` as const]} />}
+        {v.trip && <Stat label={t.tripTime} value={`${((app.sim.time - v.trip.start) / 60).toFixed(1)} ${t.min}`} />}
+        {v.service && <Stat label={t.busLine} value={app.sim.net.lines.get(v.service.line)?.name ?? '—'} />}
+        {v.service && <Stat label={t.passengers} value={String(v.service.passengers)} />}
+        {v.service && (
+          <Stat
+            label={t.nextStop}
+            value={(() => {
+              const line = app.sim.net.lines.get(v.service.line);
+              const stop = line ? app.sim.net.stops.get(line.stops[v.service.stop]) : undefined;
+              return stop ? stop.name || `${t.stopUnnamed} ${v.service.stop + 1}` : '—';
+            })()}
+          />
+        )}
       </div>
       {v.disabled && (
         <>
           <Bar value={v.disabled.remaining / v.disabled.total} hue={0} />
+          {v.disabled.kind === 'accident' &&
+            (app.sim.vehicles.some((o) => o.emergency && o.emergency.state !== 'leaving' && (o.emergency.incident === v.id || o.emergency.incident === v.crashedWith)) ? (
+              <p class="note">
+                <IconSiren size={14} /> {t.ambulanceOnWay}
+              </p>
+            ) : (
+              <button class="btn" onClick={() => app.callAmbulance(id)}>
+                <IconSiren size={16} /> {t.callAmbulance}
+              </button>
+            ))}
           <button class="btn" onClick={() => app.fixVehicle(id)}>
             <IconWrench size={16} /> {t.fix}
           </button>
@@ -209,6 +264,25 @@ export function SettingsPanel(): JSX.Element {
   return (
     <aside class="panel inspector settings">
       <PanelHeader title={t.settings} onClose={() => app.setState({ panel: null })} />
+      <Section title={t.settingsTraffic}>
+        <Segmented
+          label={t.trafficMode}
+          value={s.trafficMode}
+          options={[
+            { value: 'trips', label: t.modeTrips },
+            { value: 'wander', label: t.modeWander },
+          ]}
+          onChange={(v) => set({ trafficMode: v })}
+        />
+        {s.trafficMode === 'trips' && (
+          <>
+            <p class="note">{t.tripsHint}</p>
+            <Slider label={t.peakVehicles} value={s.tripVehicles} min={0} max={1000} step={10} onInput={(v) => set({ tripVehicles: v })} />
+          </>
+        )}
+        <Toggle label={t.emergency} checked={s.emergencyServices} onChange={(v) => set({ emergencyServices: v })} />
+        <Slider label={t.pedestriansSetting} value={Math.round(s.pedestrians * 100)} min={0} max={100} step={5} format={(v) => `${v}%`} onInput={(v) => set({ pedestrians: v / 100 })} />
+      </Section>
       <Section title={t.settingsWorld}>
         <Slider label={t.timeOfDay} value={Math.round(app.sim.timeOfDay * 4) / 4} min={0} max={23.75} step={0.25} format={fmtTime} onInput={(v) => (app.sim.timeOfDay = v)} />
         <Toggle label={t.dayNight} checked={s.dayNightCycle} onChange={(v) => set({ dayNightCycle: v })} />
@@ -245,6 +319,16 @@ export function SettingsPanel(): JSX.Element {
       </Section>
       <Section title={t.settingsRoads}>
         <Slider label={t.signalGreen} value={s.defaultGreenSeconds} min={5} max={120} onInput={(v) => set({ defaultGreenSeconds: v })} />
+        <div class="btn-row">
+          <button class="btn" onClick={() => app.greenWave()}>
+            <IconSignal size={16} /> {t.makeGreenWave}
+          </button>
+          {[...app.sim.net.nodes.values()].some((n) => n.offset !== undefined) && (
+            <button class="btn" onClick={() => app.clearGreenWaves()}>
+              {t.clearWave}
+            </button>
+          )}
+        </div>
         <Slider label={t.speedLimit} value={s.defaultSpeedLimit} min={MIN_SPEED_LIMIT} max={MAX_SPEED_LIMIT} step={10} format={(v) => `${v} ${t.kmh}`} onInput={(v) => set({ defaultSpeedLimit: v })} />
         <button class="btn" onClick={() => app.applyToAllRoads({ speedLimit: s.defaultSpeedLimit })}>
           {t.applyToAll}
